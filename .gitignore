@@ -1,0 +1,6 @@
+c/build
+c/output
+c/a
+rust/target
+.direnv
+target
