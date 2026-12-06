@@ -6,12 +6,20 @@ use color_map::map_inferno;
 use image::{ImageBuffer, ImageReader, RgbImage, Rgba};
 
 use crate::color_map::map_inferno_ansi;
+use std::{
+    ops::Range,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Barrier,
+    },
+    thread,
+};
 
 const IMAGE_SIZE: usize = 128;
 const DOMAIN_SIZE: f64 = 0.1; // m
 const MAX_TEMPERATURE: f64 = 1600.0; // C
 const TIME_STEP: f64 = 2.5e-4; // s
-const DURATION: f64 = 15.0; // s (simulation time not realtime)
+const DURATION: f64 = 20.0; // s (simulation time not realtime)
 
 const PALETTE: [Rgba<u8>; 6] = [
     Rgba([166, 207, 215, 255]), // 0 Air
@@ -24,7 +32,7 @@ const PALETTE: [Rgba<u8>; 6] = [
 
 const MATERIAL_DIFFUSIVITY: [f64; 6] = [
     2.0e-5, // 0 Air
-    1.4e-7, // 1 Water
+    1.4e-6, // 1 Water
     1.1e-4, // 2 Copper
     9.7e-5, // 3 Aluminum
     1.2e-5, // 4 Steel
@@ -32,6 +40,30 @@ const MATERIAL_DIFFUSIVITY: [f64; 6] = [
 ];
 
 type Grid = Vec<Vec<f64>>;
+struct SharedGrid(Vec<AtomicU64>);
+
+impl SharedGrid {
+    fn new(grid: &Grid) -> Self {
+        Self(grid.iter().flatten().map(|v| AtomicU64::new(v.to_bits())).collect())
+    }
+
+    #[inline]
+    fn get(&self, y: usize, x: usize) -> f64 {
+        f64::from_bits(self.0[y * IMAGE_SIZE + x].load(Relaxed))
+    }
+
+    #[inline]
+    fn set(&self, y: usize, x: usize, value: f64) {
+        self.0[y * IMAGE_SIZE + x].store(value.to_bits(), Relaxed);
+    }
+
+    fn to_grid(&self) -> Grid {
+        (0..IMAGE_SIZE)
+            .map(|y| (0..IMAGE_SIZE).map(|x| self.get(y, x)).collect())
+            .collect()
+    }
+}
+
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
@@ -80,42 +112,78 @@ fn diffusivity(pixel: &Rgba<u8>) -> f64 {
     MATERIAL_DIFFUSIVITY[material]
 }
 
+/// Assign a range of rows to a thread
+fn band(thread: usize, threads: usize, rows: usize) -> Range<usize> {
+    let base = rows / threads;
+    let extra = rows % threads;
+    let start = thread * base + thread.min(extra);
+    let len = base + usize::from(thread < extra);
+    1 + start..1 + start + len
+}
+
+// Updates a range of rows
+fn update_rows(rows: Range<usize>, read: &SharedGrid, write: &SharedGrid, diffusivity: &Grid, k: f64) {
+    for y in rows {
+        for x in 1..IMAGE_SIZE - 1 {
+            let center = read.get(y, x);
+            let alpha = diffusivity[y][x];
+
+            let flow = |ny: usize, nx: usize| {
+                alpha.min(diffusivity[ny][nx]) * (read.get(ny, nx) - center)
+            };
+
+            write.set(
+                y,
+                x,
+                center + k * (flow(y - 1, x) + flow(y + 1, x) + flow(y, x - 1) + flow(y, x + 1)),
+            );
+        }
+    }
+}
+
+
 /// Simulates many time steps the heat equation using the explicit finite-difference method.
-fn simulate(mut temperature: Grid, diffusivity: &Grid, experiment: u32) -> Grid {
+fn simulate(temperature: Grid, diffusivity: &Grid, experiment: u32) -> Grid {
     let cell_size = DOMAIN_SIZE / IMAGE_SIZE as f64;
     let k = TIME_STEP / (cell_size * cell_size);
-    let mut next = temperature.clone();
     let steps = (DURATION / TIME_STEP) as usize;
 
-    for step in 0..steps {
-        for y in 1..IMAGE_SIZE - 1 {
-            for x in 1..IMAGE_SIZE - 1 {
-                let center = temperature[y][x];
-                let alpha = diffusivity[y][x];
+    let buffers = [SharedGrid::new(&temperature), SharedGrid::new(&temperature)];
 
-                let flow = |neighbour: f64, neighbour_alpha: f64| {
-                    alpha.min(neighbour_alpha) * (neighbour - center)
-                };
+    let interior = IMAGE_SIZE - 2;
+    let threads = thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(interior);
+    let barrier = Barrier::new(threads + 1);
 
-                next[y][x] = center
-                    + k * (flow(temperature[y - 1][x], diffusivity[y - 1][x])
-                        + flow(temperature[y + 1][x], diffusivity[y + 1][x])
-                        + flow(temperature[y][x - 1], diffusivity[y][x - 1])
-                        + flow(temperature[y][x + 1], diffusivity[y][x + 1]));
+    thread::scope(|s| {
+        for t in 0..threads {
+            let (buffers, barrier) = (&buffers, &barrier);
+            let rows = band(t, threads, interior);
+
+            s.spawn(move || {
+                for step in 0..steps {
+                    let (read, write) = (&buffers[step % 2], &buffers[(step + 1) % 2]);
+                    update_rows(rows.clone(), read, write, diffusivity, k);
+                    barrier.wait();
+                }
+            });
+        }
+
+        for step in 0..steps {
+            if step % 166 == 0 {
+                let snapshot = buffers[step % 2].to_grid();
+                print_temperture_map(&snapshot, 2);
+                let path = format!("./experiment_{experiment}_output/{step}.png");
+                if let Err(e) = save_temperature_map(&snapshot, Path::new(&path)) {
+                    eprintln!("failed to save {path}: {e}");
+                  }
             }
+            barrier.wait();
         }
+    });
 
-
-        if step % 166 == 0 {
-          print_temperture_map(&temperature, 2);
-          save_temperature_map(&temperature, Path::new(&format!("./experiment_{experiment}_output/{step}.png"))).unwrap();
-        }
-
-        std::mem::swap(&mut temperature, &mut next);
-
-    }
-
-    temperature
+    buffers[steps % 2].to_grid()
 }
 
 fn save_temperature_map(temperature: &Grid, path: &Path) -> Result<(), Box<dyn Error>> {
